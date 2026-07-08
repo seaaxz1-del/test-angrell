@@ -1,0 +1,589 @@
+-- ════════════════════════════════════════════════════════════════
+--  BLADE BALL | ANGELI v7 — VIM + HOOK COMBO
+--  VirtualInputManager presses F when ball in range (no remote needed)
+--  Hook captures remote from first press → direct fire after that
+--  INSERT = show/hide | R = AutoParry | C = AutoSpam | E = Manual
+-- ════════════════════════════════════════════════════════════════
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local VIM              = game:GetService("VirtualInputManager")
+local LP               = Players.LocalPlayer
+
+-- ══ CONFIG ════════════════════════════════════════════════════════
+local CFG = {
+    AutoParry       = true,
+    AutoSpam        = false,
+    ManualSpam      = false,
+    CooldownProtect = false,
+    Accuracy        = 80,
+    ParryRange      = 38,
+    SpamInterval    = 0.03,
+    Cooldown        = 0.28,
+    GUIVisible      = true,
+    GUIKey          = Enum.KeyCode.Insert,
+    ParryKey        = Enum.KeyCode.F,   -- BLOCK key in Blade Ball
+}
+
+-- ══ RUNTIME ═══════════════════════════════════════════════════════
+local parryRemote         = nil
+local Character, HRP
+local lastParry, lastSpam = 0, 0
+local parryCount          = 0
+local toggleSync          = {}
+local liveInfo            = { dist=999, speed=0, found=false }
+local hookMode            = "none"
+local vimOk               = false
+local remoteLog           = {}
+
+-- ══ CHARACTER ════════════════════════════════════════════════════
+local function setupChar(c)
+    Character = c
+    HRP = c:WaitForChild("HumanoidRootPart", 10)
+end
+if LP.Character then setupChar(LP.Character) end
+LP.CharacterAdded:Connect(setupChar)
+
+-- ══ FIRE — VIM FIRST, DIRECT AFTER REMOTE LOCKED ═════════════════
+-- VIM: simulates pressing F exactly as if player pressed it.
+--   Works immediately — no remote capture required.
+--   Triggers game's own parry validation server-side.
+-- Direct: after hook captures remote, bypasses VIM for lower latency.
+
+local function simPress()
+    pcall(function()
+        VIM:SendKeyEvent(true,  CFG.ParryKey, false, game)
+    end)
+    task.delay(0.06, function()
+        pcall(function()
+            VIM:SendKeyEvent(false, CFG.ParryKey, false, game)
+        end)
+    end)
+end
+
+local function fireParry()
+    local t  = tick()
+    local cd = CFG.CooldownProtect and CFG.Cooldown or 0.02
+    if t - lastParry < cd then return end
+    lastParry = t; parryCount += 1
+
+    if parryRemote and parryRemote.Parent then
+        -- Remote locked — direct fire, lowest latency
+        pcall(parryRemote.FireServer, parryRemote)
+    elseif vimOk then
+        -- No remote yet — simulate keypress
+        simPress()
+    else
+        -- VIM unavailable — try both
+        pcall(function() parryRemote:FireServer() end)
+        simPress()
+    end
+end
+
+-- Test VIM availability
+pcall(function()
+    VIM:SendKeyEvent(false, Enum.KeyCode.Unknown, false, game)
+    vimOk = true
+    print("[v7] VirtualInputManager: available")
+end)
+if not vimOk then print("[v7] VirtualInputManager: unavailable — hook-only mode") end
+
+-- ══ REMOTE CAPTURE ════════════════════════════════════════════════
+-- Score all RemoteEvents — highest score wins
+local SKIP = { "chat","report","load","sound","anim","gui","leaderboard","data" }
+local HI   = { "parry","block","deflect","slash","reflect","ability","skill" }
+local LO   = { "action","hit","attack","sword","clash","damage","remote" }
+
+local function shouldSkip(name)
+    local n = name:lower()
+    for _, s in ipairs(SKIP) do if n:find(s) then return true end end
+    return false
+end
+local function scoreR(v)
+    if not v:IsA("RemoteEvent") or shouldSkip(v.Name) then return 0 end
+    local n, s = v.Name:lower(), 1
+    for _, p in ipairs(HI) do if n:find(p) then s += 8 end end
+    for _, p in ipairs(LO) do if n:find(p) then s += 2 end end
+    return s
+end
+local function trySet(v)
+    if not v or not v:IsA("RemoteEvent") or shouldSkip(v.Name) then return end
+    local k = v:GetFullName()
+    remoteLog[k] = (remoteLog[k] or 0) + 1
+    local newScore = scoreR(v)
+    local curScore = parryRemote and scoreR(parryRemote) or 0
+    -- Upgrade if: higher score, OR same score but seen more often
+    if newScore > curScore or (newScore == curScore and (remoteLog[k] or 0) >= 2) then
+        if parryRemote ~= v then
+            parryRemote = v
+            print("[v7] Remote → " .. k)
+        end
+    end
+end
+
+-- Hook __namecall — every FireServer call goes through here
+local function installHook()
+    -- Try hookmetamethod first (Synapse X, Fluxus 2)
+    local ok = pcall(function()
+        if not hookmetamethod then error("no hookmetamethod") end
+        local old; old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            if getnamecallmethod() == "FireServer" then pcall(trySet, self) end
+            return old(self, ...)
+        end))
+        hookMode = "hookmetamethod"
+    end)
+    if ok then return end
+
+    -- Try getrawmetatable + setreadonly (KRNL, Synapse fallback)
+    ok = pcall(function()
+        if not getrawmetatable or not setreadonly then error("no rawmt") end
+        local mt = getrawmetatable(game)
+        local old = mt.__namecall
+        setreadonly(mt, false)
+        mt.__namecall = newcclosure(function(self, ...)
+            if getnamecallmethod() == "FireServer" then pcall(trySet, self) end
+            return old(self, ...)
+        end)
+        setreadonly(mt, true)
+        hookMode = "rawmt"
+    end)
+    if ok then return end
+
+    -- Try replaceclosure / hookfunction
+    ok = pcall(function()
+        local hookFn = hookfunction or replaceclosure
+        if not hookFn or not getrawmetatable then error("no hookfn") end
+        local mt = getrawmetatable(game)
+        local old = mt.__namecall
+        hookFn(old, newcclosure(function(self, ...)
+            if getnamecallmethod and getnamecallmethod() == "FireServer" then
+                pcall(trySet, self)
+            end
+            return old(self, ...)
+        end))
+        hookMode = "hookfn"
+    end)
+    if ok then return end
+
+    hookMode = "scan_only"
+    print("[v7] No hook API available — scan only")
+end
+installHook()
+print("[v7] Hook mode: " .. hookMode)
+
+-- Pattern scan — backup and initial remote discovery
+local function doScan()
+    local best, bestS = nil, 0
+    for _, v in ipairs(game:GetDescendants()) do
+        local s = scoreR(v)
+        if s > bestS then best, bestS = v, s end
+    end
+    if best then trySet(best) end
+end
+task.delay(1.0, doScan)
+task.delay(3.5, doScan)
+
+game.DescendantAdded:Connect(function(v) pcall(trySet, v) end)
+
+-- Revalidate every 6s
+task.spawn(function()
+    while task.wait(6) do
+        if parryRemote and not parryRemote.Parent then
+            parryRemote = nil; remoteLog = {}
+            print("[v7] Remote lost — rescanning")
+            doScan()
+        end
+    end
+end)
+
+-- ══ BALL FINDER — FIXED ═══════════════════════════════════════════
+-- BUG IN v6: `LP.Character or workspace` when character=nil → workspace
+-- → IsDescendantOf(workspace) = true for ALL workspace objects → nothing found
+-- FIX: nil-check character separately before excluding
+
+local ballCache, ballCacheTime = nil, 0
+
+local function findBall()
+    local t = tick()
+    if ballCache and ballCache.Parent and t - ballCacheTime < 0.07 then return ballCache end
+
+    local char = LP.Character   -- nil-safe reference
+    local best, bestSp = nil, 5
+
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("BasePart") and not v.Anchored then
+            -- Exclude character parts only (not all workspace)
+            if char and v:IsDescendantOf(char) then continue end
+            local sp = v.AssemblyLinearVelocity.Magnitude
+            if sp > bestSp then best, bestSp = v, sp end
+        end
+    end
+
+    ballCache = best
+    if best then ballCacheTime = t end
+    return best
+end
+
+-- ══ KEYBINDS ══════════════════════════════════════════════════════
+UserInputService.InputBegan:Connect(function(i, gp)
+    if gp then return end
+    if i.KeyCode == CFG.GUIKey then CFG.GUIVisible = not CFG.GUIVisible; return end
+    local function tog(k)
+        CFG[k] = not CFG[k]
+        if toggleSync[k] then toggleSync[k](CFG[k]) end
+    end
+    if i.KeyCode == Enum.KeyCode.R then tog("AutoParry") end
+    if i.KeyCode == Enum.KeyCode.C then tog("AutoSpam")  end
+    if i.KeyCode == Enum.KeyCode.E and CFG.ManualSpam then fireParry() end
+end)
+
+-- ══ MAIN HEARTBEAT ════════════════════════════════════════════════
+RunService.Heartbeat:Connect(function()
+    if not HRP or not HRP.Parent then return end
+    local ball = findBall()
+    if not ball then
+        liveInfo = { dist=999, speed=0, found=false }
+        return
+    end
+
+    local dist  = (ball.Position - HRP.Position).Magnitude
+    local speed = ball.AssemblyLinearVelocity.Magnitude
+    liveInfo    = { dist=dist, speed=speed, found=true }
+
+    local effectRange = CFG.ParryRange + (CFG.Accuracy / 100) * 18 + speed * 0.06
+
+    if CFG.AutoParry and dist <= effectRange then
+        fireParry()
+    end
+
+    if CFG.AutoSpam then
+        if dist <= 13 then
+            fireParry()
+        elseif dist <= 55 then
+            local t = tick()
+            if t - lastSpam >= CFG.SpamInterval then lastSpam = t; fireParry() end
+        end
+    end
+end)
+
+-- ════════════════════════════════════════════════════════════════
+--  GUI
+-- ════════════════════════════════════════════════════════════════
+pcall(function()
+    local CoreGui = game:GetService("CoreGui")
+    local function clean(p)
+        pcall(function()
+            for _, v in ipairs(p:GetChildren()) do
+                if v.Name == "Angeli_v7" then v:Destroy() end
+            end
+        end)
+    end
+    clean(CoreGui); if gethui then clean(gethui()) end
+
+    local SG = Instance.new("ScreenGui")
+    SG.Name = "Angeli_v7"; SG.ResetOnSpawn = false
+    SG.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    if syn and syn.protect_gui then syn.protect_gui(SG); SG.Parent = CoreGui
+    elseif gethui then SG.Parent = gethui()
+    else SG.Parent = CoreGui end
+
+    local C = {
+        WIN   = Color3.fromRGB(19,19,25),    SB   = Color3.fromRGB(14,14,19),
+        SBSEL = Color3.fromRGB(36,36,50),    CARD = Color3.fromRGB(33,33,43),
+        SURF  = Color3.fromRGB(27,27,37),    BORD = Color3.fromRGB(42,42,58),
+        TEXT  = Color3.fromRGB(225,225,232), MUT  = Color3.fromRGB(98,98,122),
+        ON    = Color3.fromRGB(58,155,235),  OFF  = Color3.fromRGB(50,50,68),
+        W     = Color3.new(1,1,1),
+        G     = Color3.fromRGB(72,210,100),  R    = Color3.fromRGB(220,65,65),
+        A     = Color3.fromRGB(240,175,50),
+    }
+    local TI = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+    local function RC(p,r) local c=Instance.new("UICorner",p); c.CornerRadius=UDim.new(0,r or 7) end
+    local function Lbl(p,t,s,c,xa)
+        local l=Instance.new("TextLabel",p); l.BackgroundTransparency=1; l.Text=t
+        l.TextSize=s or 12; l.TextColor3=c or C.TEXT; l.Font=Enum.Font.GothamMedium
+        l.TextXAlignment=xa or Enum.TextXAlignment.Left
+        l.TextYAlignment=Enum.TextYAlignment.Center; l.TextTruncate=Enum.TextTruncate.AtEnd
+        return l
+    end
+
+    local WIN_W,WIN_H = 568,350
+    local TB_H        = 38
+    local SB_W        = 154
+    local PAD,CGAP    = 10,8
+    local COL_W       = math.floor((WIN_W-SB_W-1-PAD*2-CGAP)/2)
+    local HPAD,VPAD   = 12,8
+    local TGL_H,SLD_H = 26,44
+    local LBL_H,DD_H  = 16,26
+    local STATS_H     = 44
+    local colH        = WIN_H-TB_H-PAD*2-STATS_H-PAD
+
+    -- Minimized dot
+    local MinDot = Instance.new("Frame",SG)
+    MinDot.Size=UDim2.fromOffset(30,30); MinDot.Position=UDim2.fromOffset(14,14)
+    MinDot.BackgroundColor3=C.WIN; MinDot.BorderSizePixel=0; MinDot.ZIndex=50; MinDot.Visible=false; RC(MinDot,15)
+    local mdS=Instance.new("UIStroke",MinDot); mdS.Color=C.BORD; mdS.Thickness=1
+    local mdDot=Instance.new("Frame",MinDot)
+    mdDot.Size=UDim2.fromOffset(8,8); mdDot.Position=UDim2.new(0.5,-4,0.5,-5)
+    mdDot.BackgroundColor3=C.R; mdDot.BorderSizePixel=0; RC(mdDot,4)
+    local mdH=Instance.new("TextButton",MinDot); mdH.Size=UDim2.new(1,0,1,0)
+    mdH.BackgroundTransparency=1; mdH.Text=""; mdH.ZIndex=51; mdH.AutoButtonColor=false
+    mdH.MouseButton1Click:Connect(function() CFG.GUIVisible=true end)
+
+    -- Root — Active=false so GUI never blocks game clicks
+    local Root=Instance.new("Frame",SG); Root.Name="Root"
+    Root.Size=UDim2.fromOffset(WIN_W,WIN_H)
+    Root.Position=UDim2.new(0.5,-WIN_W/2,0.5,-WIN_H/2)
+    Root.BackgroundColor3=C.WIN; Root.BorderSizePixel=0
+    Root.Active=false; Root.ClipsDescendants=true; RC(Root,10)
+
+    -- Title bar
+    local TB=Instance.new("Frame",Root); TB.Size=UDim2.new(1,0,0,TB_H)
+    TB.BackgroundColor3=C.SB; TB.BorderSizePixel=0
+    local titleL=Lbl(TB,"Angeli",15,C.TEXT); titleL.Size=UDim2.new(1,-110,1,0)
+    titleL.Position=UDim2.fromOffset(16,0); titleL.Font=Enum.Font.GothamBold
+    local sDot=Instance.new("Frame",TB); sDot.Size=UDim2.fromOffset(7,7)
+    sDot.Position=UDim2.new(1,-100,0.5,-3.5); sDot.BackgroundColor3=C.R; sDot.BorderSizePixel=0; RC(sDot,4)
+    local hBtn=Instance.new("TextButton",TB); hBtn.Size=UDim2.fromOffset(60,22)
+    hBtn.Position=UDim2.new(1,-66,0.5,-11); hBtn.BackgroundColor3=C.SURF; hBtn.BorderSizePixel=0
+    hBtn.Text="INSERT"; hBtn.TextSize=9; hBtn.TextColor3=C.MUT; hBtn.Font=Enum.Font.GothamMedium
+    hBtn.AutoButtonColor=false; RC(hBtn,4); hBtn.Active=true
+    hBtn.MouseButton1Click:Connect(function() CFG.GUIVisible=false end)
+
+    -- Drag — titlebar active=true so drag works without Root.Active
+    local dragging,dragOff=false,Vector2.zero
+    local dHit=Instance.new("TextButton",TB); dHit.Size=UDim2.new(1,-130,1,0)
+    dHit.BackgroundTransparency=1; dHit.Text=""; dHit.ZIndex=10; dHit.AutoButtonColor=false; dHit.Active=true
+    dHit.MouseButton1Down:Connect(function(mx,my)
+        dragging=true; local ap=Root.AbsolutePosition; dragOff=Vector2.new(mx-ap.X,my-ap.Y)
+    end)
+    UserInputService.InputChanged:Connect(function(i)
+        if not dragging or i.UserInputType~=Enum.UserInputType.MouseMovement then return end
+        Root.Position=UDim2.fromOffset(i.Position.X-dragOff.X,i.Position.Y-dragOff.Y)
+    end)
+    UserInputService.InputEnded:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1 then dragging=false end
+    end)
+
+    -- Sidebar
+    local SB_=Instance.new("Frame",Root); SB_.Size=UDim2.new(0,SB_W,1,-TB_H)
+    SB_.Position=UDim2.fromOffset(0,TB_H); SB_.BackgroundColor3=C.SB; SB_.BorderSizePixel=0
+    local Dv=Instance.new("Frame",Root); Dv.Size=UDim2.new(0,1,1,-TB_H); Dv.Position=UDim2.fromOffset(SB_W,TB_H)
+    Dv.BackgroundColor3=C.BORD; Dv.BorderSizePixel=0
+    local sbL=Instance.new("UIListLayout",SB_); sbL.SortOrder=Enum.SortOrder.LayoutOrder; sbL.Padding=UDim.new(0,1)
+    local sbP=Instance.new("UIPadding",SB_); sbP.PaddingTop=UDim.new(0,10); sbP.PaddingLeft=UDim.new(0,6)
+    sbP.PaddingRight=UDim.new(0,6); sbP.PaddingBottom=UDim.new(0,6)
+    local function Sec(t,o)
+        local f=Instance.new("Frame",SB_); f.Size=UDim2.new(1,0,0,20); f.BackgroundTransparency=1; f.LayoutOrder=o
+        local l=Lbl(f,t,9,C.MUT); l.Size=UDim2.new(1,0,1,0); l.Font=Enum.Font.Gotham
+    end
+    local function SItem(t,ic,o,sel)
+        local b=Instance.new("TextButton",SB_); b.Size=UDim2.new(1,0,0,30)
+        b.BackgroundColor3=sel and C.SBSEL or C.SB; b.BackgroundTransparency=sel and 0 or 1
+        b.Text=""; b.BorderSizePixel=0; b.AutoButtonColor=false; b.LayoutOrder=o
+        if sel then RC(b,5)
+            local bar=Instance.new("Frame",b); bar.Size=UDim2.fromOffset(2,18)
+            bar.Position=UDim2.new(0,0,0.5,-9); bar.BackgroundColor3=C.ON; bar.BorderSizePixel=0; RC(bar,1)
+        end
+        local icL=Lbl(b,ic,13,sel and C.TEXT or C.MUT,Enum.TextXAlignment.Center)
+        icL.Size=UDim2.fromOffset(22,30); icL.Position=UDim2.fromOffset(6,0)
+        local tL=Lbl(b,t,12,sel and C.TEXT or C.MUT)
+        tL.Size=UDim2.new(1,-32,1,0); tL.Position=UDim2.fromOffset(32,0)
+        tL.Font=sel and Enum.Font.GothamMedium or Enum.Font.Gotham
+    end
+    Sec("MAIN",0); SItem("Blatant","⊙",1,true); SItem("Player","👤",2,false)
+    Sec("WORLD",3); SItem("Miscellaneous","☰",4,false)
+    Sec("MENU",5); SItem("Configs","📋",6,false)
+
+    -- Content
+    local CX=SB_W+1
+    local Ct=Instance.new("Frame",Root); Ct.Size=UDim2.fromOffset(WIN_W-CX,WIN_H-TB_H)
+    Ct.Position=UDim2.fromOffset(CX,TB_H); Ct.BackgroundColor3=C.WIN; Ct.BorderSizePixel=0
+
+    -- Stats bar
+    local SBar=Instance.new("Frame",Ct); SBar.Size=UDim2.new(1,-PAD*2,0,STATS_H)
+    SBar.Position=UDim2.new(0,PAD,1,-PAD-STATS_H)
+    SBar.BackgroundColor3=C.SURF; SBar.BorderSizePixel=0; RC(SBar,5)
+
+    local remL=Lbl(SBar,"Remote: scanning...",9,C.A); remL.Size=UDim2.new(1,-8,0,15)
+    remL.Position=UDim2.fromOffset(8,3); remL.Font=Enum.Font.Code
+    local modeL=Lbl(SBar,"Hook: "..hookMode,9,C.MUT); modeL.Size=UDim2.new(0.5,0,0,15)
+    modeL.Position=UDim2.fromOffset(8,20); modeL.Font=Enum.Font.Code
+    local vimL=Lbl(SBar,"VIM: "..(vimOk and "ON" or "OFF"),9,vimOk and C.G or C.R,Enum.TextXAlignment.Right)
+    vimL.Size=UDim2.new(0.5,-8,0,15); vimL.Position=UDim2.new(0.5,0,0,20); vimL.Font=Enum.Font.Code
+
+    local function SL(t,xa,xp,xs)
+        local l=Lbl(SBar,t,10,C.MUT,xa); l.Font=Enum.Font.Code
+        l.Size=UDim2.new(xs,0,0,13)
+        l.Position=UDim2.new(xp,xa==Enum.TextXAlignment.Left and 8 or 0,1,-14)
+        return l
+    end
+    local dL=SL("Dist: --",Enum.TextXAlignment.Left,0,0.25)
+    local sL=SL("Spd: --",Enum.TextXAlignment.Center,0.25,0.22)
+    local bL=SL("Ball: --",Enum.TextXAlignment.Center,0.47,0.28)
+    local pL=SL("Parries: 0",Enum.TextXAlignment.Right,0.75,0.25)
+
+    -- Columns
+    local LCol=Instance.new("Frame",Ct); LCol.Size=UDim2.fromOffset(COL_W,colH)
+    LCol.Position=UDim2.fromOffset(PAD,PAD); LCol.BackgroundTransparency=1
+    local ll=Instance.new("UIListLayout",LCol); ll.SortOrder=Enum.SortOrder.LayoutOrder; ll.Padding=UDim.new(0,8)
+    local RCol=Instance.new("Frame",Ct); RCol.Size=UDim2.fromOffset(COL_W,colH)
+    RCol.Position=UDim2.fromOffset(PAD+COL_W+CGAP,PAD); RCol.BackgroundTransparency=1
+    local rl=Instance.new("UIListLayout",RCol); rl.SortOrder=Enum.SortOrder.LayoutOrder; rl.Padding=UDim.new(0,8)
+
+    local function cH(...)
+        local t,items=0,{...}
+        for i,h in ipairs(items) do t+=h; if i<#items then t+=6 end end
+        return 36+t
+    end
+    local function Card(par,title,h,ord)
+        local c=Instance.new("Frame",par); c.Size=UDim2.fromOffset(COL_W,h)
+        c.BackgroundColor3=C.CARD; c.BorderSizePixel=0; c.LayoutOrder=ord; RC(c,8)
+        local p=Instance.new("UIPadding",c); p.PaddingTop=UDim.new(0,VPAD); p.PaddingBottom=UDim.new(0,VPAD)
+        p.PaddingLeft=UDim.new(0,HPAD); p.PaddingRight=UDim.new(0,HPAD)
+        local hdr=Lbl(c,title,9,C.MUT); hdr.Size=UDim2.new(1,0,0,14); hdr.Font=Enum.Font.Gotham
+        local inn=Instance.new("Frame",c); inn.Size=UDim2.new(1,0,1,-20); inn.Position=UDim2.fromOffset(0,20)
+        inn.BackgroundTransparency=1
+        local il=Instance.new("UIListLayout",inn); il.SortOrder=Enum.SortOrder.LayoutOrder; il.Padding=UDim.new(0,6)
+        return inn
+    end
+
+    local TW,TH,KN=36,20,16
+    local function TRow(par,text,key,badge,ord)
+        local row=Instance.new("Frame",par); row.Size=UDim2.new(1,0,0,TGL_H)
+        row.BackgroundTransparency=1; row.LayoutOrder=ord
+        if badge then
+            local bf=Instance.new("Frame",row); bf.Size=UDim2.fromOffset(20,20)
+            bf.Position=UDim2.new(1,-44,0.5,-10); bf.BackgroundColor3=C.SURF; bf.BorderSizePixel=0; RC(bf,4)
+            local bl=Lbl(bf,badge,10,C.MUT,Enum.TextXAlignment.Center); bl.Size=UDim2.new(1,0,1,0)
+        end
+        local tr=Instance.new("Frame",row); tr.Size=UDim2.fromOffset(TW,TH)
+        tr.Position=UDim2.new(1,-TW,0.5,-TH/2)
+        tr.BackgroundColor3=CFG[key] and C.ON or C.OFF; tr.BorderSizePixel=0; RC(tr,TH/2)
+        local kn=Instance.new("Frame",tr); kn.Size=UDim2.fromOffset(KN,KN)
+        kn.Position=CFG[key] and UDim2.fromOffset(TW-KN-2,(TH-KN)/2) or UDim2.fromOffset(2,(TH-KN)/2)
+        kn.BackgroundColor3=C.W; kn.BorderSizePixel=0; RC(kn,KN/2)
+        local lw=badge and (COL_W-HPAD*2-TW-28) or (COL_W-HPAD*2-TW-4)
+        local l=Lbl(row,text,12,C.TEXT); l.Size=UDim2.fromOffset(lw,TGL_H)
+        local hit=Instance.new("TextButton",row); hit.Size=UDim2.new(1,0,1,0)
+        hit.BackgroundTransparency=1; hit.Text=""; hit.ZIndex=5; hit.AutoButtonColor=false; hit.Active=true
+        local function sv(v)
+            CFG[key]=v
+            TweenService:Create(tr,TI,{BackgroundColor3=v and C.ON or C.OFF}):Play()
+            TweenService:Create(kn,TI,{Position=v and UDim2.fromOffset(TW-KN-2,(TH-KN)/2) or UDim2.fromOffset(2,(TH-KN)/2)}):Play()
+        end
+        toggleSync[key]=sv; hit.MouseButton1Click:Connect(function() sv(not CFG[key]) end)
+    end
+
+    local function SRow(par,text,key,mn,mx,fmt,ord)
+        local row=Instance.new("Frame",par); row.Size=UDim2.new(1,0,0,SLD_H)
+        row.BackgroundTransparency=1; row.LayoutOrder=ord
+        local top=Instance.new("Frame",row); top.Size=UDim2.new(1,0,0,18); top.BackgroundTransparency=1
+        local nl=Lbl(top,text,12,C.TEXT); nl.Size=UDim2.new(0.62,0,1,0)
+        local vl=Lbl(top,string.format(fmt,CFG[key]),12,C.MUT,Enum.TextXAlignment.Right)
+        vl.Size=UDim2.new(0.38,0,1,0); vl.Position=UDim2.new(0.62,0,0,0)
+        local trk=Instance.new("Frame",row); trk.Size=UDim2.new(1,0,0,4); trk.Position=UDim2.fromOffset(0,30)
+        trk.BackgroundColor3=C.SURF; trk.BorderSizePixel=0; RC(trk,2)
+        local pct=math.clamp((CFG[key]-mn)/(mx-mn),0,1)
+        local fill=Instance.new("Frame",trk); fill.Size=UDim2.new(pct,0,1,0)
+        fill.BackgroundColor3=C.W; fill.BorderSizePixel=0; RC(fill,2)
+        local kn=Instance.new("Frame",trk); kn.Size=UDim2.fromOffset(12,12)
+        kn.Position=UDim2.new(pct,-6,0.5,-6); kn.BackgroundColor3=C.W; kn.BorderSizePixel=0; RC(kn,6)
+        local ha=Instance.new("TextButton",row); ha.Size=UDim2.new(1,0,0,24); ha.Position=UDim2.fromOffset(0,20)
+        ha.BackgroundTransparency=1; ha.Text=""; ha.ZIndex=5; ha.AutoButtonColor=false; ha.Active=true
+        local slid=false
+        local function upd(sx)
+            local ap=trk.AbsolutePosition; local as=trk.AbsoluteSize
+            local r=math.clamp((sx-ap.X)/as.X,0,1); local rng=mx-mn
+            local st=rng>=50 and 1 or (rng>=5 and 0.5 or (rng>=1 and 0.1 or 0.01))
+            local v=math.clamp(math.floor((mn+rng*r)/st+0.5)*st,mn,mx)
+            CFG[key]=v; fill.Size=UDim2.new(r,0,1,0); kn.Position=UDim2.new(r,-6,0.5,-6); vl.Text=string.format(fmt,v)
+        end
+        ha.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then slid=true; upd(i.Position.X) end end)
+        UserInputService.InputChanged:Connect(function(i) if slid and i.UserInputType==Enum.UserInputType.MouseMovement then upd(i.Position.X) end end)
+        UserInputService.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then slid=false end end)
+    end
+
+    local function LRow(par,t,o) local r=Instance.new("Frame",par); r.Size=UDim2.new(1,0,0,LBL_H); r.BackgroundTransparency=1; r.LayoutOrder=o; Lbl(r,t,12,C.TEXT).Size=UDim2.new(1,0,1,0) end
+
+    local aDD=nil
+    local function DRow(par,key,opts,ord)
+        local row=Instance.new("Frame",par); row.Size=UDim2.new(1,0,0,DD_H); row.BackgroundTransparency=1; row.LayoutOrder=ord
+        local btn=Instance.new("TextButton",row); btn.Size=UDim2.new(1,0,1,0); btn.BackgroundColor3=C.SURF
+        btn.BorderSizePixel=0; btn.Text=""; btn.AutoButtonColor=false; btn.Active=true; RC(btn,5)
+        local cl=Lbl(btn,CFG[key],12,C.TEXT); cl.Size=UDim2.new(1,-24,1,0); cl.Position=UDim2.fromOffset(10,0)
+        Lbl(btn,"⇅",11,C.MUT,Enum.TextXAlignment.Center).Size=UDim2.fromOffset(20,DD_H)
+        local IH=26; local lW=COL_W-HPAD*2
+        local pan=Instance.new("Frame",SG); pan.Size=UDim2.fromOffset(lW,#opts*IH+8)
+        pan.BackgroundColor3=C.CARD; pan.BorderSizePixel=0; pan.ZIndex=100; pan.Visible=false; RC(pan,6)
+        local us=Instance.new("UIStroke",pan); us.Color=C.BORD
+        local up2=Instance.new("UIPadding",pan); up2.PaddingTop=UDim.new(0,4); up2.PaddingBottom=UDim.new(0,4)
+        Instance.new("UIListLayout",pan).SortOrder=Enum.SortOrder.LayoutOrder
+        for idx,opt in ipairs(opts) do
+            local it=Instance.new("TextButton",pan); it.Size=UDim2.new(1,0,0,IH); it.BackgroundTransparency=1
+            it.Text=opt; it.TextSize=12; it.TextColor3=opt==CFG[key] and C.TEXT or C.MUT
+            it.Font=Enum.Font.GothamMedium; it.TextXAlignment=Enum.TextXAlignment.Left
+            it.BorderSizePixel=0; it.LayoutOrder=idx; it.AutoButtonColor=false; it.ZIndex=101
+            local ip=Instance.new("UIPadding",it); ip.PaddingLeft=UDim.new(0,10)
+            it.MouseEnter:Connect(function() TweenService:Create(it,TI,{BackgroundTransparency=0}):Play() end)
+            it.MouseLeave:Connect(function() TweenService:Create(it,TI,{BackgroundTransparency=1}):Play() end)
+            it.MouseButton1Click:Connect(function()
+                CFG[key]=opt; cl.Text=opt; pan.Visible=false; aDD=nil
+                for _,c2 in ipairs(pan:GetChildren()) do if c2:IsA("TextButton") then c2.TextColor3=c2.Text==opt and C.TEXT or C.MUT end end
+            end)
+        end
+        btn.MouseButton1Click:Connect(function()
+            if aDD and aDD~=pan then aDD.Visible=false; aDD=nil end
+            if pan.Visible then pan.Visible=false; aDD=nil; return end
+            task.defer(function()
+                local ap=btn.AbsolutePosition; local as=btn.AbsoluteSize
+                pan.Position=UDim2.fromOffset(ap.X,ap.Y+as.Y+2); pan.Visible=true; aDD=pan
+            end)
+        end)
+    end
+
+    -- Cards
+    local aI=Card(LCol,"AUTOMATIC",cH(TGL_H,SLD_H,SLD_H),0)
+    TRow(aI,"Auto Parry","AutoParry","R",0)
+    SRow(aI,"Accuracy","Accuracy",10,100,"%.0f",1)
+    SRow(aI,"Parry Range","ParryRange",10,80,"%.0f",2)
+
+    local uI=Card(LCol,"UTILITIES",cH(TGL_H,SLD_H),1)
+    TRow(uI,"Manual Spam","ManualSpam","E",0)
+    SRow(uI,"Cooldown","Cooldown",0.05,1.0,"%.2f",1)
+
+    local cI=Card(RCol,"CLOSEST",cH(TGL_H,SLD_H),0)
+    TRow(cI,"Auto Spam","AutoSpam","C",0)
+    SRow(cI,"Spam Interval","SpamInterval",0.02,0.20,"%.2f",1)
+
+    local mI=Card(RCol,"MISC",cH(TGL_H,LBL_H,DD_H),1)
+    TRow(mI,"Cooldown Protect","CooldownProtect",nil,0)
+    LRow(mI,"Protection Method",1)
+    DRow(mI,"ProtectMethod",{"Ability","Delay","Smart"},2)
+
+    -- Stats loop
+    RunService.Heartbeat:Connect(function()
+        Root.Visible=CFG.GUIVisible; MinDot.Visible=not CFG.GUIVisible
+        local rok=parryRemote~=nil and parryRemote.Parent~=nil
+        sDot.BackgroundColor3=rok and C.G or C.R; mdDot.BackgroundColor3=rok and C.G or C.R
+        if rok then remL.Text="Remote: "..parryRemote.Name.." ✓"; remL.TextColor3=C.G
+        else remL.Text="Remote: scanning..."; remL.TextColor3=C.A end
+        modeL.Text="Hook: "..hookMode
+        modeL.TextColor3=(hookMode~="none" and hookMode~="scan_only") and C.G or C.A
+        local info=liveInfo
+        if info.found then
+            dL.Text=string.format("Dist: %.1f",info.dist); dL.TextColor3=info.dist<=CFG.ParryRange and C.G or C.MUT
+            sL.Text=string.format("Spd: %.0f",info.speed); sL.TextColor3=info.speed>20 and C.A or C.MUT
+            bL.Text="Ball: found"; bL.TextColor3=C.G
+        else
+            dL.Text="Dist: --"; dL.TextColor3=C.MUT; sL.Text="Spd: --"; sL.TextColor3=C.MUT
+            bL.Text="Ball: --"; bL.TextColor3=C.MUT
+        end
+        pL.Text="Parries: "..parryCount
+    end)
+end)
+
+print("[Angeli v7] Ready | VIM="..(vimOk and "ON" or "OFF").." | Hook="..hookMode)
